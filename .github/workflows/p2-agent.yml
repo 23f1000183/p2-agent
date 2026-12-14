@@ -1,0 +1,48 @@
+name: p2-agent
+
+# Each run listens for ~5h50m and then starts the next run itself, so one agent is always
+# online. The hourly schedule is only a backup (GitHub often skips scheduled runs).
+# To stop the agent: Actions > p2-agent > "..." > Disable workflow.
+on:
+  schedule:
+    - cron: "41 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: p2-agent
+  cancel-in-progress: false
+
+jobs:
+  listen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 358
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install tools
+        run: pip install telethon requests pandas numpy beautifulsoup4 lxml pillow httpx
+
+      - name: Run Telegram agent
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_SESSION: ${{ secrets.TG_SESSION }}
+          AIPIPE_TOKEN: ${{ secrets.AIPIPE_TOKEN }}
+          P2_GROUP: ${{ vars.P2_GROUP }}
+          MODEL: openai/gpt-4.1-mini
+          RUN_MINUTES: "350"
+        run: python agent.py
+
+      - name: Start the next listener
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run p2-agent.yml --ref main
