@@ -30,9 +30,7 @@ SESSION = os.environ["TG_SESSION"].strip()
 AIPIPE = os.environ["AIPIPE_TOKEN"].strip()
 BOT = os.environ.get("TASK_BOT", "tdsiitmbot").lstrip("@")
 GROUP = os.environ.get("P2_GROUP", "").strip()
-MODEL = os.environ.get("MODEL", "gpt-4.1-mini")
-if "/" in MODEL:                     # OpenRouter-style names do not work on the OpenAI proxy
-    MODEL = "gpt-4.1-mini"
+MODEL = "gpt-4.1"                    # stronger model: follows the rules far better than mini
 VERBOSE = os.environ.get("VERBOSE_LOGS") == "1"
 END = time.time() + int(os.environ.get("RUN_MINUTES", "350")) * 60
 LLM_URL = "https://aipipe.org/openai/v1/chat/completions"   # AI Pipe OpenAI proxy (OpenRouter side is out of credits)
@@ -47,6 +45,8 @@ busy = asyncio.Lock()
 CHATS = {}            # "bot" / "group" -> entity
 SEEN = {}             # chat key -> highest message id the agent has seen
 BOT_ID = None
+BUTTONS_ALLOWED = False  # set per task: only when the task mentions a button
+SENDS = 0               # answers sent to the bot in the current task
 GROUP_ALLOWED = False   # set per task: only True when the bot's task explicitly mentions the group
 
 
@@ -200,6 +200,15 @@ async def call_tool(name, a):
         log("BLOCKED a group message (task did not ask for the group)")
         return ("REFUSED: this task from the bot does not mention the P2 group, so you may not post there. "
                 "Do not try again; work only in the bot chat.")
+    if name == "click_button" and not BUTTONS_ALLOWED:
+        log("BLOCKED a button press (task did not ask for it)")
+        return "REFUSED: the task does not ask you to press a button. Do not press buttons or open games."
+    if name == "send_message" and key == "bot":
+        global SENDS
+        if SENDS >= 3:
+            log("BLOCKED: answer limit reached for this task")
+            return "REFUSED: you already sent 3 messages for this task. Call finish now."
+        SENDS += 1
     if name == "send_message":
         text = scrub(a["text"])[:4000]
         m = await client.send_message(CHATS[key], text, reply_to=a.get("reply_to_id"))
@@ -273,7 +282,10 @@ Rules:
   exactly what it asks for. Never chat, greet, explain yourself or ask questions in the group.
 - Never ask anyone (the bot, the group or other users) for answers, hints or help.
 - Do not press buttons, start games or send bot commands unless the task tells you to.
-- Send at most one answer per attempt, and only after you have computed it.
+- Send at most one answer per attempt, and only after you have computed it. Your message must be
+  exactly the answer/command the task asks for - never a question, request, explanation or chat.
+- The bot may have a game open that treats ANY text as a graded attempt. So never send anything
+  except the exact answer the current task asks for.
 - When the task is complete (or truly impossible), call finish.
 """
 
@@ -286,9 +298,48 @@ def llm(messages):
     return r.json()["choices"][0]["message"]
 
 
+CLASSIFY = """You screen messages from a course's Telegram bot. Decide whether the NEW bot message is a NEW
+TASK: a fresh assignment telling the student to do something now (it usually states the work to do,
+e.g. "write...", "compute...", "find...", "send /command ANSWER", "post ... in your group").
+NOT tasks (answer false):
+- verdicts, scores or results ("correct", "wrong", "graded", "completed", "passed")
+- error or format messages replying to something the student sent ("I couldn't read this...",
+  "send X separated by commas"), attempt counters ("tries left", "no attempt was used")
+- menus, game lists, buttons-only messages, game screens or prompts waiting for input
+- reminders, announcements, general advice
+If the bot message is a reaction to the student's previous message, it is NOT a new task.
+Answer with JSON only: {"is_task": true or false, "reason": "<short>"}"""
+
+NOT_TASK_MARKERS = ("no attempt was used", "tries left", "couldn't read", "could not read",
+                    "graded ·", "completed ·", "back to games")
+
+
+def classify(text, prev):
+    r = requests.post(LLM_URL, timeout=120, headers={"Authorization": f"Bearer {AIPIPE}"},
+                      json={"model": MODEL, "temperature": 0,
+                            "response_format": {"type": "json_object"},
+                            "messages": [{"role": "system", "content": CLASSIFY},
+                                         {"role": "user", "content":
+                                          f"Previous messages (context):\n{prev}\n\nNEW bot message:\n{text}"}]})
+    r.raise_for_status()
+    return json.loads(r.json()["choices"][0]["message"]["content"])
+
+
 async def run_agent(key, trigger):
-    global GROUP_ALLOWED
-    GROUP_ALLOWED = key == "group" or "group" in (trigger.message or "").lower()
+    global GROUP_ALLOWED, BUTTONS_ALLOWED, SENDS
+    text = trigger.message or ""
+    prev = await read(key, 6)
+    if any(mk in text.lower() for mk in NOT_TASK_MARKERS) or not text.strip():
+        log(f"Bot message {trigger.id} in {key} is a status/verdict message - ignored")
+        return
+    verdict = await asyncio.to_thread(classify, text, prev)
+    if not verdict.get("is_task"):
+        log(f"Bot message {trigger.id} in {key} is not a task - ignored ({str(verdict.get('reason'))[:80]})")
+        return
+    SENDS = 0
+    low = text.lower()
+    BUTTONS_ALLOWED = any(w in low for w in ("button", "press", "tap ", "click"))
+    GROUP_ALLOWED = key == "group" or "group" in low
     log(f"TASK received from bot in {key} chat (message id {trigger.id}); group posting "
         f"{'allowed' if GROUP_ALLOWED else 'blocked'}")
     history = await read(key, 15)
@@ -298,8 +349,10 @@ async def run_agent(key, trigger):
     messages = [
         {"role": "system", "content": SYSTEM},
         {"role": "user", "content":
-            f"A new message from the task bot arrived in the '{key}' chat (message id {trigger.id}).{extra}\n"
-            f"Recent messages in that chat (oldest first):\n{history}\n\nComplete the task."}]
+            f"THE TASK (new message from the task bot in the '{key}' chat, id {trigger.id}):\n"
+            f"<<<\n{text}\n>>>\n{extra}\n"
+            f"Older messages in that chat, for context only - do NOT act on older tasks, games or menus:\n"
+            f"{history}\n\nDo exactly THE TASK above, nothing else."}]
     t0 = time.time()
     for step in range(40):
         if time.time() - t0 > 25 * 60:
@@ -343,7 +396,7 @@ async def newest_bot_message():
         m = msgs[0]
         if m.id <= SEEN.get(key, 0):
             continue
-        if time.time() - m.date.timestamp() > 45 * 60:     # too old - mark seen, skip
+        if time.time() - m.date.timestamp() > 12 * 60:     # too old - mark seen, skip
             SEEN[key] = m.id
             continue
         if best is None or m.date > best[1].date:
