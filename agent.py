@@ -30,10 +30,12 @@ SESSION = os.environ["TG_SESSION"].strip()
 AIPIPE = os.environ["AIPIPE_TOKEN"].strip()
 BOT = os.environ.get("TASK_BOT", "tdsiitmbot").lstrip("@")
 GROUP = os.environ.get("P2_GROUP", "").strip()
-MODEL = os.environ.get("MODEL", "openai/gpt-4.1-mini")
+MODEL = os.environ.get("MODEL", "gpt-4.1-mini")
+if "/" in MODEL:                     # OpenRouter-style names do not work on the OpenAI proxy
+    MODEL = "gpt-4.1-mini"
 VERBOSE = os.environ.get("VERBOSE_LOGS") == "1"
 END = time.time() + int(os.environ.get("RUN_MINUTES", "350")) * 60
-LLM_URL = "https://aipipe.org/openrouter/v1/chat/completions"
+LLM_URL = "https://aipipe.org/openai/v1/chat/completions"   # AI Pipe OpenAI proxy (OpenRouter side is out of credits)
 WORK = pathlib.Path("/tmp/work")
 WORK.mkdir(parents=True, exist_ok=True)
 SECRETS = [s for s in (API_HASH, SESSION, AIPIPE) if s]
