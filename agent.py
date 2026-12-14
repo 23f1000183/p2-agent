@@ -47,6 +47,7 @@ busy = asyncio.Lock()
 CHATS = {}            # "bot" / "group" -> entity
 SEEN = {}             # chat key -> highest message id the agent has seen
 BOT_ID = None
+GROUP_ALLOWED = False   # set per task: only True when the bot's task explicitly mentions the group
 
 
 def log(*a, secret=False):
@@ -195,6 +196,10 @@ async def call_tool(name, a):
             return f"chat '{key}' is not available (P2_GROUP not found?)"
     if name == "read_messages":
         return await read(key, a.get("limit", 15))
+    if name in ("send_message", "send_file") and key == "group" and not GROUP_ALLOWED:
+        log("BLOCKED a group message (task did not ask for the group)")
+        return ("REFUSED: this task from the bot does not mention the P2 group, so you may not post there. "
+                "Do not try again; work only in the bot chat.")
     if name == "send_message":
         text = scrub(a["text"])[:4000]
         m = await client.send_message(CHATS[key], text, reply_to=a.get("reply_to_id"))
@@ -261,7 +266,14 @@ Rules:
 - Use run_python / run_shell for any computation, data fetching or file work - do not guess numbers.
 - After you send an answer, call wait_for_reply to read the bot's verdict. If it says the answer is
   wrong or incomplete, fix it and try again (up to a few attempts).
-- Only send messages to the group if the task asks you to.
+- FIRST decide whether the new bot message is actually a TASK (an instruction to do something).
+  Verdicts ("correct", "wrong", scores), confirmations, menus, game lists, reminders and other
+  informational messages are NOT tasks: call finish immediately without sending anything.
+- Post in the P2 group ONLY when the bot's task explicitly tells you to post there, and post only
+  exactly what it asks for. Never chat, greet, explain yourself or ask questions in the group.
+- Never ask anyone (the bot, the group or other users) for answers, hints or help.
+- Do not press buttons, start games or send bot commands unless the task tells you to.
+- Send at most one answer per attempt, and only after you have computed it.
 - When the task is complete (or truly impossible), call finish.
 """
 
@@ -275,7 +287,10 @@ def llm(messages):
 
 
 async def run_agent(key, trigger):
-    log(f"TASK received from bot in {key} chat (message id {trigger.id})")
+    global GROUP_ALLOWED
+    GROUP_ALLOWED = key == "group" or "group" in (trigger.message or "").lower()
+    log(f"TASK received from bot in {key} chat (message id {trigger.id}); group posting "
+        f"{'allowed' if GROUP_ALLOWED else 'blocked'}")
     history = await read(key, 15)
     extra = ""
     if key == "bot" and CHATS.get("group") is not None:
