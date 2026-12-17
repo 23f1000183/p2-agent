@@ -43,6 +43,7 @@ jobs:
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
           TG_SESSION: ${{ secrets.TG_SESSION }}
           AIPIPE_TOKEN: ${{ secrets.AIPIPE_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           P2_GROUP: ${{ vars.P2_GROUP }}
           MODEL: openai/gpt-4.1-mini
           RUN_MINUTES: "350"
