@@ -364,56 +364,64 @@ Rules:
 # ---------- AI providers: Gemini (free) first, AI Pipe as fallback ----------
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta/openai"
-_GEMINI_MODEL = None
+_GEMINI_MODELS = None
+_LAST_GOOD = None
 
 
-def gemini_model():
-    """Pick the newest general 'flash' model this key can use (names change often)."""
-    global _GEMINI_MODEL
-    if _GEMINI_MODEL:
-        return _GEMINI_MODEL
-    _GEMINI_MODEL = "gemini-flash-latest"
+def gemini_models():
+    """Candidate models, best first: newest Flash models, then newest Flash-Lite ones.
+    (Names change often, and the big models are sometimes overloaded.)"""
+    global _GEMINI_MODELS
+    if _GEMINI_MODELS is not None:
+        return _GEMINI_MODELS
+    flash, lite = [], []
     try:
         r = requests.get(GEMINI_BASE + "/models", timeout=30,
                          headers={"Authorization": f"Bearer {GEMINI_KEY}"})
         ids = [m["id"].split("/")[-1] for m in r.json().get("data", [])]
-        bad = ("lite", "image", "tts", "audio", "live", "embed", "thinking", "exp", "8b")
-        cands = [i for i in ids if "flash" in i and not any(b in i for b in bad)]
+        bad = ("image", "tts", "audio", "live", "embed", "thinking", "exp", "8b", "omni")
 
         def ver(i):
             nums = re.findall(r"\d+(?:\.\d+)?", i)
             return (float(nums[0]) if nums else 0, "preview" not in i, -len(i))
-        if cands:
-            _GEMINI_MODEL = max(cands, key=ver)
+        for i in ids:
+            if i.startswith("gemini-") and "flash" in i and not any(b in i for b in bad):
+                (lite if "lite" in i else flash).append(i)
+        flash.sort(key=ver, reverse=True)
+        lite.sort(key=ver, reverse=True)
     except Exception as e:
         log("could not list Gemini models:", e)
-    log("Gemini model:", _GEMINI_MODEL)
-    return _GEMINI_MODEL
+    _GEMINI_MODELS = (flash[:2] + lite[:3]) or ["gemini-flash-lite-latest", "gemini-flash-latest"]
+    log("Gemini models to try:", ", ".join(_GEMINI_MODELS))
+    return _GEMINI_MODELS
 
 
-def chat(payload, timeout=300):
-    """POST an OpenAI-style chat request; Gemini first, then AI Pipe. Returns the response JSON."""
+def chat(payload, timeout=120):
+    """POST an OpenAI-style chat request: Gemini models in turn (last working one first),
+    then AI Pipe. Returns the response JSON."""
+    global _LAST_GOOD
     errors = []
     providers = []
     if GEMINI_KEY:
-        providers.append(("Gemini", GEMINI_BASE + "/chat/completions", GEMINI_KEY, gemini_model()))
+        models = gemini_models()
+        if _LAST_GOOD in models:
+            models = [_LAST_GOOD] + [m for m in models if m != _LAST_GOOD]
+        providers += [("Gemini", GEMINI_BASE + "/chat/completions", GEMINI_KEY, m) for m in models]
     if AIPIPE:
         providers.append(("AI Pipe", LLM_URL, AIPIPE, MODEL))
     for name, url, key, model in providers:
-        for attempt in range(3):
-            try:
-                r = requests.post(url, timeout=timeout, headers={"Authorization": f"Bearer {key}"},
-                                  json=dict(payload, model=model))
-            except Exception as e:
-                errors.append(f"{name}: {e}")
-                break
-            if r.ok:
-                return r.json()
-            errors.append(f"{name} HTTP {r.status_code}: {r.text[:200]}")
-            if r.status_code == 429 and name == "Gemini" and attempt < 2:
-                time.sleep(20)          # free-tier per-minute limit: wait and retry
-                continue
-            break
+        try:
+            r = requests.post(url, timeout=timeout, headers={"Authorization": f"Bearer {key}"},
+                              json=dict(payload, model=model))
+        except Exception as e:
+            errors.append(f"{model}: {type(e).__name__}")
+            continue
+        if r.ok:
+            if name == "Gemini" and model != _LAST_GOOD:
+                _LAST_GOOD = model
+                log("Using AI model", model)
+            return r.json()
+        errors.append(f"{model} HTTP {r.status_code}: {r.text[:120]}")
     raise RuntimeError("All AI providers failed: " + " | ".join(errors))
 
 
