@@ -457,7 +457,10 @@ If the bot message is a reaction to the student's previous message, it is NOT a 
 Answer with JSON only: {"is_task": true or false, "reason": "<short>"}"""
 
 NOT_TASK_MARKERS = ("no attempt was used", "tries left", "couldn't read", "could not read",
-                    "graded ·", "completed ·", "back to games")
+                    "graded ·", "completed ·", "back to games",
+                    # games the student plays personally - never answer these for them
+                    "participation guess", "insurance", "your prediction", "attendance",
+                    "form a group", "tap play")
 
 
 def classify(text, prev):
