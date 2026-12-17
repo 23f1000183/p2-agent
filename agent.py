@@ -396,32 +396,47 @@ def gemini_models():
     return _GEMINI_MODELS
 
 
-def chat(payload, timeout=120):
-    """POST an OpenAI-style chat request: Gemini models in turn (last working one first),
-    then AI Pipe. Returns the response JSON."""
+def chat(payload, timeout=60):
+    """POST an OpenAI-style chat request to all Gemini candidate models AT ONCE and return the
+    first successful answer (the free models are often overloaded or slow); AI Pipe is the
+    fallback. Returns the response JSON."""
     global _LAST_GOOD
+    import concurrent.futures as cf
     errors = []
-    providers = []
+
+    def call(name, url, key, model, t):
+        r = requests.post(url, timeout=t, headers={"Authorization": f"Bearer {key}"},
+                          json=dict(payload, model=model))
+        if not r.ok:
+            raise RuntimeError(f"{model} HTTP {r.status_code}: {r.text[:120]}")
+        return model, r.json()
+
     if GEMINI_KEY:
         models = gemini_models()
-        if _LAST_GOOD in models:
-            models = [_LAST_GOOD] + [m for m in models if m != _LAST_GOOD]
-        providers += [("Gemini", GEMINI_BASE + "/chat/completions", GEMINI_KEY, m) for m in models]
-    if AIPIPE:
-        providers.append(("AI Pipe", LLM_URL, AIPIPE, MODEL))
-    for name, url, key, model in providers:
+        pool = cf.ThreadPoolExecutor(max_workers=len(models))
+        futs = [pool.submit(call, "Gemini", GEMINI_BASE + "/chat/completions", GEMINI_KEY, m, timeout)
+                for m in models]
         try:
-            r = requests.post(url, timeout=timeout, headers={"Authorization": f"Bearer {key}"},
-                              json=dict(payload, model=model))
+            for f in cf.as_completed(futs, timeout=timeout + 5):
+                try:
+                    model, j = f.result()
+                except Exception as e:
+                    errors.append(str(e)[:150])
+                    continue
+                if model != _LAST_GOOD:
+                    _LAST_GOOD = model
+                    log("Using AI model", model)
+                pool.shutdown(wait=False, cancel_futures=True)
+                return j
+        except cf.TimeoutError:
+            errors.append(f"Gemini: no answer within {timeout}s")
+        pool.shutdown(wait=False, cancel_futures=True)
+        log("Gemini failed:", " | ".join(errors)[:400])
+    if AIPIPE:
+        try:
+            return call("AI Pipe", LLM_URL, AIPIPE, MODEL, timeout)[1]
         except Exception as e:
-            errors.append(f"{model}: {type(e).__name__}")
-            continue
-        if r.ok:
-            if name == "Gemini" and model != _LAST_GOOD:
-                _LAST_GOOD = model
-                log("Using AI model", model)
-            return r.json()
-        errors.append(f"{model} HTTP {r.status_code}: {r.text[:120]}")
+            errors.append(str(e)[:150])
     raise RuntimeError("All AI providers failed: " + " | ".join(errors))
 
 
@@ -449,7 +464,7 @@ def classify(text, prev):
     j = chat({"temperature": 0, "response_format": {"type": "json_object"},
               "messages": [{"role": "system", "content": CLASSIFY},
                            {"role": "user", "content":
-                            f"Previous messages (context):\n{prev}\n\nNEW bot message:\n{text}"}]}, timeout=120)
+                            f"Previous messages (context):\n{prev}\n\nNEW bot message:\n{text}"}]}, timeout=40)
     content = j["choices"][0]["message"]["content"] or "{}"
     m = re.search(r"\{.*\}", content, re.S)
     return json.loads(m.group(0) if m else "{}")
@@ -563,7 +578,7 @@ async def newest_bot_message():
         if CHATS.get(key) is None:
             continue
         kw = {} if key == "bot" else {"from_user": CHATS["bot"]}
-        msgs = await client.get_messages(CHATS[key], limit=1, **kw)
+        msgs = await asyncio.wait_for(client.get_messages(CHATS[key], limit=1, **kw), 60)
         if not msgs or msgs[0].out or msgs[0].sender_id != BOT_ID:
             continue
         m = msgs[0]
@@ -579,6 +594,7 @@ async def newest_bot_message():
 
 async def handle_pending():
     async with busy:
+      try:
         for _ in range(10):
             found = await newest_bot_message()
             if not found:
@@ -586,9 +602,11 @@ async def handle_pending():
             key, m = found
             SEEN[key] = max(SEEN.get(key, 0), m.id)
             try:
-                await run_agent(key, m)
+                await asyncio.wait_for(run_agent(key, m), 30 * 60)
             except Exception:
                 log("agent error:", traceback.format_exc()[-1500:])
+      except Exception:
+        log("handle_pending error:", traceback.format_exc()[-800:])
 
 
 async def main():
@@ -624,6 +642,8 @@ async def main():
     while time.time() < END:
         await asyncio.sleep(15)
         ticks += 1
+        if ticks % 40 == 0:
+            log(f"alive; busy={busy.locked()}; paused tasks={len(PENDING)}")
         if busy.locked():
             continue
         await resume_due()
