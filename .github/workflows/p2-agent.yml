@@ -30,6 +30,13 @@ jobs:
       - name: Install tools
         run: pip install telethon requests pandas numpy beautifulsoup4 lxml pillow httpx
 
+      - name: Restore agent memory (paused team tasks)
+        uses: actions/cache/restore@v4
+        with:
+          path: state
+          key: p2-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: p2-state-
+
       - name: Run Telegram agent
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
@@ -39,7 +46,16 @@ jobs:
           P2_GROUP: ${{ vars.P2_GROUP }}
           MODEL: openai/gpt-4.1-mini
           RUN_MINUTES: "350"
+          STATE_DIR: state
         run: python agent.py
+
+      - name: Save agent memory
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: state
+          key: p2-state-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Start the next listener
         if: always()
