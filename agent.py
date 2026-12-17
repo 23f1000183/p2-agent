@@ -28,7 +28,7 @@ from telethon.sessions import StringSession
 API_ID = int(os.environ["TG_API_ID"])
 API_HASH = os.environ["TG_API_HASH"].strip()
 SESSION = os.environ["TG_SESSION"].strip()
-AIPIPE = os.environ["AIPIPE_TOKEN"].strip()
+AIPIPE = os.environ.get("AIPIPE_TOKEN", "").strip()
 BOT = os.environ.get("TASK_BOT", "tdsiitmbot").lstrip("@")
 GROUP = os.environ.get("P2_GROUP", "").strip()
 MODEL = "gpt-4.1"                    # stronger model: follows the rules far better than mini
@@ -37,7 +37,7 @@ END = time.time() + int(os.environ.get("RUN_MINUTES", "350")) * 60
 LLM_URL = "https://aipipe.org/openai/v1/chat/completions"   # AI Pipe OpenAI proxy (OpenRouter side is out of credits)
 WORK = pathlib.Path("/tmp/work")
 WORK.mkdir(parents=True, exist_ok=True)
-SECRETS = [s for s in (API_HASH, SESSION, AIPIPE) if s]
+SECRETS = [s for s in (API_HASH, SESSION, AIPIPE, os.environ.get("GEMINI_API_KEY", "").strip()) if s]
 for s in SECRETS:
     print(f"::add-mask::{s}", flush=True)
 
@@ -229,7 +229,7 @@ TOOLS = [
 
 def run_proc(cmd, **kw):
     env = {k: v for k, v in os.environ.items()
-           if k not in ("TG_API_ID", "TG_API_HASH", "TG_SESSION", "AIPIPE_TOKEN", "GITHUB_TOKEN")
+           if k not in ("TG_API_ID", "TG_API_HASH", "TG_SESSION", "AIPIPE_TOKEN", "GEMINI_API_KEY", "GITHUB_TOKEN")
            and not k.startswith("ACTIONS_")}
     try:
         r = subprocess.run(cmd, cwd=WORK, env=env, capture_output=True, text=True, timeout=180, **kw)
@@ -361,12 +361,64 @@ Rules:
 """
 
 
+# ---------- AI providers: Gemini (free) first, AI Pipe as fallback ----------
+GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta/openai"
+_GEMINI_MODEL = None
+
+
+def gemini_model():
+    """Pick the newest general 'flash' model this key can use (names change often)."""
+    global _GEMINI_MODEL
+    if _GEMINI_MODEL:
+        return _GEMINI_MODEL
+    _GEMINI_MODEL = "gemini-flash-latest"
+    try:
+        r = requests.get(GEMINI_BASE + "/models", timeout=30,
+                         headers={"Authorization": f"Bearer {GEMINI_KEY}"})
+        ids = [m["id"].split("/")[-1] for m in r.json().get("data", [])]
+        bad = ("lite", "image", "tts", "audio", "live", "embed", "thinking", "exp", "8b")
+        cands = [i for i in ids if "flash" in i and not any(b in i for b in bad)]
+
+        def ver(i):
+            nums = re.findall(r"\d+(?:\.\d+)?", i)
+            return (float(nums[0]) if nums else 0, "preview" not in i, -len(i))
+        if cands:
+            _GEMINI_MODEL = max(cands, key=ver)
+    except Exception as e:
+        log("could not list Gemini models:", e)
+    log("Gemini model:", _GEMINI_MODEL)
+    return _GEMINI_MODEL
+
+
+def chat(payload, timeout=300):
+    """POST an OpenAI-style chat request; Gemini first, then AI Pipe. Returns the response JSON."""
+    errors = []
+    providers = []
+    if GEMINI_KEY:
+        providers.append(("Gemini", GEMINI_BASE + "/chat/completions", GEMINI_KEY, gemini_model()))
+    if AIPIPE:
+        providers.append(("AI Pipe", LLM_URL, AIPIPE, MODEL))
+    for name, url, key, model in providers:
+        for attempt in range(3):
+            try:
+                r = requests.post(url, timeout=timeout, headers={"Authorization": f"Bearer {key}"},
+                                  json=dict(payload, model=model))
+            except Exception as e:
+                errors.append(f"{name}: {e}")
+                break
+            if r.ok:
+                return r.json()
+            errors.append(f"{name} HTTP {r.status_code}: {r.text[:200]}")
+            if r.status_code == 429 and name == "Gemini" and attempt < 2:
+                time.sleep(20)          # free-tier per-minute limit: wait and retry
+                continue
+            break
+    raise RuntimeError("All AI providers failed: " + " | ".join(errors))
+
+
 def llm(messages):
-    r = requests.post(LLM_URL, timeout=300, headers={"Authorization": f"Bearer {AIPIPE}"},
-                      json={"model": MODEL, "messages": messages, "tools": TOOLS, "temperature": 0})
-    if not r.ok:
-        raise RuntimeError(f"AI Pipe HTTP {r.status_code}: {r.text[:300]}")
-    return r.json()["choices"][0]["message"]
+    return chat({"messages": messages, "tools": TOOLS, "temperature": 0})["choices"][0]["message"]
 
 
 CLASSIFY = """You screen messages from a course's Telegram bot. Decide whether the NEW bot message is a NEW
@@ -386,14 +438,13 @@ NOT_TASK_MARKERS = ("no attempt was used", "tries left", "couldn't read", "could
 
 
 def classify(text, prev):
-    r = requests.post(LLM_URL, timeout=120, headers={"Authorization": f"Bearer {AIPIPE}"},
-                      json={"model": MODEL, "temperature": 0,
-                            "response_format": {"type": "json_object"},
-                            "messages": [{"role": "system", "content": CLASSIFY},
-                                         {"role": "user", "content":
-                                          f"Previous messages (context):\n{prev}\n\nNEW bot message:\n{text}"}]})
-    r.raise_for_status()
-    return json.loads(r.json()["choices"][0]["message"]["content"])
+    j = chat({"temperature": 0, "response_format": {"type": "json_object"},
+              "messages": [{"role": "system", "content": CLASSIFY},
+                           {"role": "user", "content":
+                            f"Previous messages (context):\n{prev}\n\nNEW bot message:\n{text}"}]}, timeout=120)
+    content = j["choices"][0]["message"]["content"] or "{}"
+    m = re.search(r"\{.*\}", content, re.S)
+    return json.loads(m.group(0) if m else "{}")
 
 
 async def run_agent(key, trigger):
