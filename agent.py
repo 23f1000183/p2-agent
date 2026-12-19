@@ -147,10 +147,30 @@ def fmt(m):
     return "\n".join(parts)
 
 
+# Text the agent has really seen from OTHER people / tools. Codes it sends must come from here,
+# so it can never invent a teammate's fragment (that is what failed Agent Relay on 19 Dec).
+OBSERVED = []
+TOKEN_RE = re.compile(r"\b(?=[A-Z0-9]*\d)(?=[A-Z0-9]*[A-Z])[A-Z0-9]{8,}\b")
+
+
+def observe(text):
+    if text:
+        OBSERVED.append(str(text))
+        del OBSERVED[:-400]
+
+
+def invented_tokens(text):
+    seen = "\n".join(OBSERVED).upper()
+    return [t for t in TOKEN_RE.findall(text or "") if t.upper() not in seen]
+
+
 async def read(key, limit=15):
     msgs = await client.get_messages(CHATS[key], limit=min(int(limit), 50))
     if msgs:
         SEEN[key] = max(SEEN.get(key, 0), max(m.id for m in msgs))
+        for m in msgs:
+            if not m.out:
+                observe(m.message)
     return "\n".join(fmt(m) for m in reversed(msgs)) or "(no messages)"
 
 
@@ -258,6 +278,12 @@ async def call_tool(name, a):
         if SENDS >= MAX_SENDS:
             log("BLOCKED: message limit reached for this task")
             return f"REFUSED: you already sent {MAX_SENDS} messages for this task. Call finish now."
+        bad = invented_tokens(a.get("text", ""))
+        if bad:
+            log(f"BLOCKED a message with {len(bad)} value(s) not seen in any message or tool output")
+            return ("REFUSED: these values do not appear in any message you received or any tool output: "
+                    + ", ".join(bad) + ". Never guess or invent a value (e.g. a teammate's fragment). "
+                    "If you are waiting for teammates, call wait_and_resume with the deadline and notes.")
         SENDS += 1
     if name == "send_message":
         text = scrub(a["text"])[:4000]
@@ -279,6 +305,8 @@ async def call_tool(name, a):
                 msgs = await client.get_messages(CHATS[key], limit=20)
                 new = [m for m in msgs if m.id > start_seen and not m.out]
                 SEEN[key] = max(SEEN.get(key, 0), max(m.id for m in msgs))
+                for m in new:
+                    observe(m.message)
                 return "\n".join(fmt(m) for m in reversed(new))
         return "no new message within timeout"
     if name == "click_button":
@@ -304,9 +332,13 @@ async def call_tool(name, a):
         return f"sent (id {m.id})"
     if name == "run_python":
         (WORK / "_snippet.py").write_text(a["code"], encoding="utf-8")
-        return await asyncio.to_thread(run_proc, [sys.executable, "_snippet.py"])
+        out = await asyncio.to_thread(run_proc, [sys.executable, "_snippet.py"])
+        observe(out.split("STDERR:")[0])
+        return out
     if name == "run_shell":
-        return await asyncio.to_thread(run_proc, ["bash", "-lc", a["command"]])
+        out = await asyncio.to_thread(run_proc, ["bash", "-lc", a["command"]])
+        observe(out.split("STDERR:")[0])
+        return out
     if name == "wait_and_resume":
         mins = max(5, min(int(a.get("minutes", 30)), 240))
         dl = parse_deadline(a.get("deadline")) if a.get("deadline") else CURRENT.get("deadline")
@@ -441,7 +473,17 @@ def chat(payload, timeout=60):
 
 
 def llm(messages):
-    return chat({"messages": messages, "tools": TOOLS, "temperature": 0})["choices"][0]["message"]
+    """Retry with back-off: the free Gemini models often answer 429 (rate limit) or 503."""
+    last = None
+    for wait in (0, 20, 45, 90):
+        if wait:
+            log(f"AI busy - retrying in {wait}s")
+            time.sleep(wait)
+        try:
+            return chat({"messages": messages, "tools": TOOLS, "temperature": 0})["choices"][0]["message"]
+        except Exception as e:
+            last = e
+    raise last
 
 
 CLASSIFY = """You screen messages from a course's Telegram bot. Decide whether the NEW bot message is a NEW
@@ -500,6 +542,8 @@ async def work(task, resumed):
     PENDING.pop(task["id"], None)
     save_state()
     SENDS = task.get("sends", 0)
+    OBSERVED.clear()
+    observe(task["text"])
     GROUP_ALLOWED = task["group_allowed"]
     BUTTONS_ALLOWED = task["buttons_allowed"]
     key = task["key"]
@@ -529,7 +573,19 @@ async def work(task, resumed):
         if time.time() - t0 > 25 * 60:
             log("task time limit reached")
             break
-        msg = await asyncio.to_thread(llm, messages)
+        try:
+            msg = await asyncio.to_thread(llm, messages)
+        except Exception as e:
+            # don't lose the task: pause it and try again in 10 minutes
+            log("AI failed mid-task - pausing for 10 min:", str(e)[:200])
+            dl = task.get("deadline") or parse_deadline(task["text"])
+            if dl and dl < time.time() + 60:
+                return
+            task.update(resume_at=time.time() + 600, deadline=dl, sends=SENDS,
+                        notes=(task.get("notes") or "") + "\n(The AI failed mid-task; check what you already sent.)")
+            PENDING[task["id"]] = dict(task)
+            save_state()
+            return
         calls = msg.get("tool_calls") or []
         messages.append({"role": "assistant", "content": msg.get("content") or "",
                          **({"tool_calls": calls} if calls else {})})
